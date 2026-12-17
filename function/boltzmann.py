@@ -68,18 +68,28 @@ class MassiveNeutrino:
 
 @pytree_dataclass
 class Background:
+    a: float
+    hubble: float
     rho_r: float
-    rho_b: float
-    rho_l: float
+    p_r: float
     rho_nu: float
     p_nu: float
+    rho_b: float
+    p_b: float
+    rho_c: float
+    p_c: float
     rho_mnu: float
+    p_mnu: float
+    rho_l: float
+
+    @property
+    def rho_tot(self):
+        return self.rho_r + self.rho_b + self.rho_l + self.rho_nu + self.rho_mnu
 
 
 @pytree_dataclass
 class Cosmology:
-    a: float
-    hubble: float
+    background: Background
     metric: Metric
     cdm: CDM
     b: Baryon
@@ -95,7 +105,46 @@ class Params:
     ombh2: float
     omch2: float
     mnu: jnp.array  # e.g. [0.06, 0.0, 0.0]
+    q_grid: jnp.array  # momentum grid for massive neutrinos
     G: float = 6.67430e-11
+
+
+def fluid_sources(rho, p, delta, theta, c_s2=None):
+    delta_rho = rho * delta
+    delta_p = p * c_s2 if c_s2 is not None else p * delta
+    return delta_rho, delta_p, 0.0  # anisotropic stress is zero
+
+
+def massless_ratiation_sources(rho, multipoles, k):
+    f0 = multipoles.f[0]
+    f2 = multipoles.f[2]
+    delta_rho = rho * f0 * 4 / 3
+    delta_p = delta_rho / 3
+    sigma = f2 / 2
+    return delta_rho, delta_p, sigma
+
+
+def massive_nu_sources(mnu, a, q_grid, psi_l, f0_q, k):
+    # psi_l: array shape (lmax+1, nq)
+    eps = jnp.sqrt(q_grid**2 + (a * mnu) ** 2)
+    # δρ = 4π a^-4 ∫ dq q^2 ε f0(q) Ψ0
+    integrand_rho = q_grid**2 * eps * f0_q * psi_l[0]
+    delta_rho = 4 * jnp.pi * jnp.trapz(integrand_rho, x=q_grid) / a**4
+
+    # δP = 4π a^-4 ∫ dq q^4/(3ε) f0(q) Ψ0
+    integrand_P = q_grid**4 / eps * f0_q * psi_l[0]
+    delta_P = (4 * jnp.pi / 3) * jnp.trapz(integrand_P, x=q_grid) / a**4
+
+    # anisotropic stress π = (8π/15) a^-4 ∫ dq q^4/ε f0(q) Ψ2
+    integrand_pi = q_grid**4 / eps * f0_q * psi_l[2]
+    sigma = (8 * jnp.pi / 15) * jnp.trapz(integrand_pi, x=q_grid) / a**4
+
+    # θ from dipole:
+    theta = (
+        k * (4 * jnp.pi / a**4) * jnp.trapz(q_grid**3 * f0_q * psi_l[1] / eps, x=q_grid)
+    )
+
+    return delta_rho, delta_P, sigma, theta
 
 
 def initialise(params: Params, k, tau_i):
@@ -107,8 +156,26 @@ def initialise(params: Params, k, tau_i):
     # a_i =
 
 
-def background(tau, params: Params) -> Background:
+def background(tau, bg: Background, params: Params) -> Background:
     """Background cosmology."""
+    a = bg.a
+    rho_tot = bg.rho_tot
+    curly_H = jnp.sqrt(a**2 * rho_tot)
+
+    da = a * curly_H
+
+    # TODO: check weird units
+    drho_b = -3 * curly_H * bg.rho_b
+    drho_c = -3 * curly_H * bg.rho_c
+    drho_r = -4 * curly_H * bg.rho_r
+    drho_nu = -4 * curly_H * bg.rho_nu
+
+    return Background(
+        da,
+        # ???,
+        drho_r,
+        drho_nu,
+    )
 
 
 def metric(a, hubble, metric: Metric, deltaT00, deltaTii, k):
@@ -442,12 +509,15 @@ def massive_nu_rhs(
 
 
 def eb(t, state: Cosmology, k, params):
+
+
     a, hubble = state.a, state.hubble
     # background
     hubble_dot = None
 
+    # vmap sources over species
     # TODO: build these
-    deltaT00 = None
+    deltaT00 = state.background.rho_b* state.b.delta 
     deltaTii = None
     metric_dot = metric(a, hubble, state.metric, deltaT00, deltaTii, k)
 
